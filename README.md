@@ -2,6 +2,8 @@
 
 Community support files for selected Terncy/Xiaoyan devices.
 
+**Language:** English | [简体中文](README.zh-CN.md)
+
 ## Included Files
 
 ```text
@@ -31,7 +33,7 @@ zigbee2mqtt/terncy-ws10-d4.mjs
 
 zigbee2mqtt/terncy-vg01.mjs
   Zigbee2MQTT external converter for the TERNCY-VG01 VRV air conditioner
-  gateway (report-only, see docs/protocol-comparison.md section 6).
+  gateway (per-unit state and control, see the TERNCY-VG01 section).
 
 zigbee2mqtt/terncy-dim001.mjs / terncy-dim003.mjs / terncy-dl002.mjs /
 terncy-lb001.mjs / terncy-mt001.mjs
@@ -64,8 +66,8 @@ docs/
 
 ## Verification Status
 
-> **WARNING:** Only `terncy-ws07-d3.mjs`, `terncy-sp01.mjs`,
-> `terncy-cm01.mjs` and `terncy-rm02.mjs` have been verified on physical
+> **WARNING:** `terncy-ws07-d3.mjs`, `terncy-sp01.mjs`, `terncy-cm01.mjs`,
+> `terncy-rm02.mjs` and `terncy-vg01.mjs` have been verified on physical
 > devices. Every other converter in this repository is derived from gateway
 > firmware reverse engineering (node-struct, disassembly, and App
 > cross-validation) and has **NOT** been tested on real hardware.
@@ -74,15 +76,18 @@ docs/
 > risk**, and please report your findings so they can be corrected and marked
 > as verified.
 
-- `terncy-ws07-d3.mjs`, `terncy-sp01.mjs`, `terncy-cm01.mjs` and
-  `terncy-rm02.mjs` are verified on physical devices.
+- `terncy-ws07-d3.mjs`, `terncy-sp01.mjs`, `terncy-cm01.mjs`,
+  `terncy-rm02.mjs` and `terncy-vg01.mjs` are verified on physical devices.
 - `terncy-ws04-d1/d2/d3.mjs` and `terncy-ws10-d1/d3/d4.mjs` are derived from the
   gateway firmware node-struct (endpoint/cluster layout) plus the same private
   cluster protocol verified on the WS07-D3. They have not yet been re-verified
   on physical devices; see `docs/protocol-comparison.md` for the full
-  reverse-engineering vs. verified-converter comparison.
-- `terncy-vg01.mjs` parses indoor-unit report frames only; downlink AC control
-  is not sent until the GeneralControl addressing fields are sniffed.
+  reverse-engineering vs. verified-converter comparison. The WS10-D1 LED
+  behaviour itself was verified on hardware on 2026-11-21.
+- `terncy-vg01.mjs` is live-verified on a GW2 gateway with 5 indoor units
+  (2026-11-28): per-unit state, poll/refresh and all write paths work. The unit
+  addresses are fixed in the converter; adding or replacing an indoor unit
+  requires editing the `UNITS` table.
 - `terncy-cm07.mjs` now uses the same percent-open local cover converters as
   CM01/RM02 (the earlier standard cover + `invert_cover` version inverted the
   position). Lift, motor report and tilt are static-verified; its own lift/tilt
