@@ -111,17 +111,30 @@
 | 方向 | 簇 | cmd | 语义 |
 |---|---|---|---|
 | 下行 | 0x0102 | 0/1/2 | Up-Open / Down-Close / Stop（标准） |
-| 下行 | 0x0102 | **5** | GoToLiftPercentage（u8，`EzspZclWindowCoveringSetPercentRequest` 反汇编确认） |
-| 下行 | 0x0102 | **7** | GoToTiltValue（u16，`EzspZclWindowCoveringSetTiltAngleRequest`；仅 CM07 支持） |
+| 下行 | 0x0102 | **5** | GoToLiftPercentage（u8，`EzspZclWindowCoveringSetPercentRequest` 反汇编确认；**0=全关 100=全开**，开% 语义） |
+| 下行 | 0x0102 | **7** | GoToTiltValue（u16，`EzspZclWindowCoveringSetTiltAngleRequest`；仅 CM07 支持；**-90..90 二补码**） |
 | 下行 | 0xFCCC | 9/10/12/17/25/26/27/36/37/40 | 校准类（DeleteAllTrip / FactoryRecovery / SetDirection / SetDragging / Set·RunTo·DeleteTripPosition / ConfigBoundary / TimeoutControl / StartMoving） |
-| 上行 | 0xFCCC | ？ | `EzspZclXyanReportMotorStatusAndPercent`（构造函数未导出，cmd 号需嗅探） |
+| 上行 | 0xFCCC | **0x26** | `[motorStatus(u8), currentPosition(u8)]`：0=停/1=开中/2=关中，位置=开%，未校准=255（CM01 抓包实锤；CM07 同族同协议） |
+
+### 位置语义（2026-11-28 纠正）
+- attr 8 与 cmd 5 都是**开%**（0=全关，100=全开），与 ZCL 规范相反。
+  zhc 的 `cover_position_tilt` 会做 `100 - value`，**不能直接用于本族**。
+  CM01/CM07/RM02 转换器一律用本地 cover 转换器；不要用 `invert_cover`
+  （它会连 UpOpen/DownClose 一起翻转，而这两个命令本身是对的）。
+
+### 行程限位（标准属性，2026-11-28 定名）
+- CM07 node-struct：attr16 InstalledOpenLimitLift=0、attr17 InstalledClosedLimitLift=0xffff、
+  attr18 InstalledOpenLimitTilt=0、attr19 InstalledClosedLimitTilt=0xffff。
+  0xffff = 未配置，不用 expose。
 
 ### tilt 支持
 - CM07：WindowCovering attr23=0x14 → **支持 tilt**（备份 tiltAngle=-85 有效值）
 - CM01 / RM02：tiltAngle=-190855846（无效哨兵）→ 不支持 tilt
+- 编码 = 二补码（-90=`0xFFA6`，0=`0x0000`，+90=`0x005A`），网关 `WriteAttrTask`
+  原样 `ldrh` 写入 u16，无 +90 偏移；attr 0x0004 回读同一符号约定。
 
 ### z2m exposes 建议
-- `e.cover_position()`（标准 fz/tz cover；注意 0=关 100=开与 App 方向一致性需实测）
+- `e.cover_position()`（**本地** fz/tz cover，开% 语义；不要用标准 fz/tz cover）
 - `motor_status`：0xFCCC attr 0x12 读取（ea.STATE_GET）
 - `trip_configured`：attr 0x14；`motor_direction`：attr 0x11 或 cmd 12
 - CM07 追加 `tilt`（cmd 7；**单位已由 App 侧确认为角度 -90˚~90˚**，见 `app_extract/README.md` 交叉验证）
@@ -162,12 +175,45 @@
   网关有完整处理（`onZclDoorLockOperationEventNotification`）→ z2m 可映射为 `action`
   （如 `unlock_keypad` / `lock_keypad`，含 source 字段）
 
-### z2m exposes 建议
+### SL02 事件与钥匙表（2026-11-28 定案）
+
+**事件码**（`libLiveConsts.so get_door_lock_op_event_name` 0xb4b0）：
+0..15 与 ZCL 一致；**门铃 = 100 (0x64)**，不是 proto 里的 16。
+`protos/const.proto CODE_DOOR_BELL=16` 是 App 侧枚举，转换器两者都接受。
+
+**事件来源**（`get_door_lock_event_source` 0xb428）：
+0 keypad / 1 rf / 2 manual / 3 rfid / 16 fingerprint / 17 indoor_button /
+18 auto_lock / 19 outdoor_close_button / **0xff indeterminate**。
+
+**锁状态判定位图**（权威）：
+- locked = `{1,3,4,7,8,10,11,13}`（mask 0x16cd）
+- unlocked = `{2,5,6,9,12,14}`（mask 0x1499）
+睡眠设备属性上报延迟大，转换器用事件码即时更新 `state`。
+
+**PIN 管理命令**（标准 DoorLock）：
+- cmd 5 SetPinCode：`userid(u16) + userStatus(u8) + userType(u8) + pin(octet string)`
+- cmd 6 GetPinCode：`userid(u16)`
+- cmd 7 ClearPinCode：`userid(u16)`
+本轮不暴露（需专用 UX，误操作会锁死门）。
+
+**ProgrammingEventNotification** 用 ZCL 标准编号
+（1 master_code_changed / 2 pin_added / 3 pin_deleted / 4 pin_changed /
+5 rfid_added / 6 rfid_deleted）；固件 `get_door_lock_prog_event_name` 是另一套
+厂商编号，两者错位，以 ZCL 为准。
+
+**E19 GetKeys**：0xfe03 cmd 1，mfg 0x1228，载荷 `[u8,u8]`；响应项 u16，
+`bit15..14`=类型/标志，`bit13..0`=用户编号。attr 8=keyTableLength(u16)，
+attr 9=tableState(u8)。App 的钥匙类型 2/4/6/8（数字密码/卡片/指纹/远程）
+来自 `LiveLockKey.type`，与 E19 的 2 bit 字段不是同一套编号。
+
+### z2m exposes 建议（已实现）
 - `e.lock()`（fz.lock + tz.lock，标准）
 - `e.battery()`（fz.battery）
 - `door_state`（attr3）、`auto_relock_time`、`sound_volume`
-- E19 密钥表可不 expose（配对/卡片管理功能，z2m 场景用不上）；如需：`key_table_length` + `key_table_state`
-- 操作事件 → `action`（可选增强）
+- 操作事件 → `action` / `action_user` / `action_source_name`（含 100=门铃、0xff=indeterminate）
+- 管理事件 → `programming_action` / `programming_user` / `programming_source_name`
+- E19 只读：`e19_key_table_length` + `e19_table_state`（attr 8/9）
+- PIN 管理（Set/Get/ClearPinCode）与 E19 增删钥匙本轮不暴露
 
 ---
 
@@ -182,9 +228,9 @@
 | MT001 | MT001 | 0x010c | light + brightness + color_temp 142–625 |
 | TERNCY-ST01-CV | TERNCY-ST01-CV | 0x010d | light + brightness + color_xy(+hs) + color_temp |
 | TERNCY-CM01 | TERNCY-CM01 | 0x0202 | cover_position + motor_status + 校准 |
-| TERNCY-CM07 | TERNCY-CM07 | 0x0202 | 同 CM01 + tilt |
+| TERNCY-CM07 | TERNCY-CM07 | 0x0202 | 同 CM01（开% 本地 cover + 0x26）+ tilt_angle(-90..90) |
 | TERNCY-RM02 | TERNCY-RM02 | 0x0202 | 同 CM01（窗帘控制器，非遥控） |
-| TERNCY-SL02 | TERNCY-SL02 | 0x000a | lock + battery + door_state（睡眠设备） |
+| TERNCY-SL02 | TERNCY-SL02 | 0x000a | lock + battery + door_state + 事件/管理事件 + E19 只读（睡眠设备） |
 
 遗留待嗅探项（不阻塞转换器编写）：
 1. ~~0xFCCC 窗帘私有上报帧的 cmd 号与负载布局~~ **已解决**：0xFCCC cmd 0x26（`onZclClusterCommand` 分发表反汇编确认），motorStatus/percent 字段在帧内 0x19-0x1c 区域（字节序待嗅探最终确认）

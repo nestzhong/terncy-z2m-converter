@@ -102,6 +102,9 @@ VG01 的 0xFDDD 协议见 `terncy-vg01.mjs` 头注释：上行 0x09 报告帧按
 - CM01 / CM07 / RM02（窗帘，dev 0x0202；标准 WindowCovering cmd5 百分比/cmd7 tilt；
   0xFCCC 窗帘属性区 0x11–0x18 已反汇编定名：0x11 方向/0x12 状态/0x14 行程校准/0x15 电机类型/0x18 指示灯；
   校准走 0xFCCC cmd 9/10/12/17/25/26/27/36/37/40；CM07 支持 tilt）
+  - **CM07 校准实测（2026-11-28 空口）**：App 一键校准只发
+    `DeleteAllTrip`(cmd 9) + WC `DownClose`(cmd 1)，设备自动跑完约 30s，
+    **不发 UpOpen**；attr8 由 255 哨兵变回 100 即完成。与 RM02 的点动流程不同。
 - SL02（门锁，dev 0x000a，睡眠设备；DoorLock 标准 + 0xFE03=E19 密钥表，
   attr8=keyTableLength、attr9=tableState、cmd1=GetKeys）
 - ~~RM02（场景遥控）~~ 更正：RM02 是窗帘控制器（备份实体为柔纱帘/香格里拉帘）；

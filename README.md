@@ -83,10 +83,10 @@ docs/
   reverse-engineering vs. verified-converter comparison.
 - `terncy-vg01.mjs` parses indoor-unit report frames only; downlink AC control
   is not sent until the GeneralControl addressing fields are sniffed.
-- `terncy-cm07.mjs` is still the static-reverse-engineering version (standard
-  cover + `invert_cover` fallback + tilt), **not yet capture-verified**. The
-  CM01/RM02 captures strongly suggest CM07 shares the same percent-open lift
-  semantics; it will be rewritten like the RM02 once its own capture is taken.
+- `terncy-cm07.mjs` now uses the same percent-open local cover converters as
+  CM01/RM02 (the earlier standard cover + `invert_cover` version inverted the
+  position). Lift, motor report and tilt are static-verified; its own lift/tilt
+  writes have **not yet been capture-verified on a physical CM07**.
 - `terncy-dim001/dim003/dl002/lb001/mt001.mjs`, `terncy-st01-cv.mjs`, and
   `terncy-sl02.mjs` are derived from the gateway firmware node-struct plus
   disassembly-confirmed command/attribute semantics (see
@@ -182,19 +182,67 @@ until their App-level meaning is verified.
 
 ### TERNCY-VG01
 
-Report-only support for the VRV air conditioner gateway on private cluster
-`0xfddd`:
+VRV air conditioner gateway on private cluster `0xfddd`. Live-verified on a
+GW2 VG01 (5 indoor units) on 2026-11-28.
 
-- Parses uplink command `0x09` (UpdateZhhUnit) frames into per-unit state
-  keys: `unit_<addr>_online`, `unit_<addr>_running`,
-  `unit_<addr>_target_temperature`, `unit_<addr>_local_temperature`,
-  `unit_<addr>_fan_speed`, `unit_<addr>_work_mode`, `unit_<addr>_error_code`.
+- Parses both uplink paths into per-unit state keys
+  (`unit_<addr>_online`, `_running`, `_target_temperature`,
+  `_local_temperature`, `_fan_speed`, `_work_mode`, `_error_code`):
+  - command `0x09` — single-unit update pushed when something changes;
+  - command `0x08` — the answer to the poll, a full snapshot of all units
+    (`00 00 <count>` followed by `<count>` × 9-byte records, same layout as
+    `0x09`: `group, unit, online, running, target, current, fan, mode, error`).
   `<addr>` is the two-byte unit address (high byte = group, low byte = unit
   number) encoded as hex, e.g. `unit_0101_running`.
-- Downlink control (command `0x01` GeneralControl, sub-commands `0x31`-`0x34`)
-  is reconstructed from firmware but intentionally not sent yet: the unit
-  addressing fields and the work-mode/fan-speed enums need one over-the-air
-  sniff of a real AC operation first.
+- Writable: `unit_<addr>_running`, `unit_<addr>_target_temperature` (16–30 °C),
+  `unit_<addr>_work_mode` (`auto/cool/heat/dry/fan`) and
+  `unit_<addr>_fan_speed` (`auto/high/medium/low`). Each write sends command
+  `0x01` GeneralControl with the confirmed layout
+  `[subCommand, value, 0x01, addr_hi, addr_lo]` and manufacturer code `0x1228`.
+- Polls command `0x07` (`index=0, count=6`) every 15 s, mirroring the gateway
+  firmware, which is what makes the `0x08` snapshot arrive. Verified: all five
+  units refresh every poll even when nothing changes.
+- The five unit addresses are hardcoded from the gateway backup
+  (`-01-0101` … `-01-0105`: 次卧/餐厅/书房/客厅/主卧). Adding or replacing an
+  indoor unit requires editing the `UNITS` table.
+- Enum values are the App's real enum codes, taken from its icon switch
+  (`_DeviceViewState::airCondModeImageUrl` / `airCondWindSpeedImageUrl`):
+  `mode: 0=auto, 1=cool, 2=dry, 4=fan, 8=heat`,
+  `fan: 0=auto, 1=high, 2=medium, 4=low`.
+  Do **not** use the capability bitmask the App also stores
+  (`heat=0x10, cool=0x02, dry=0x04, fan=0x08, low=0x08`): it shifted every
+  entry by one and produced the wrong mode (symptom: `cool` ran dehumidify,
+  `heat` was rejected, `low` fell back to auto after ~15 s). Verified by
+  writing every value on units 0101 and 0102.
+- Device behaviour to know: when `work_mode` is `auto`, the indoor unit takes
+  over the fan speed and overwrites a manual `low`/`medium` within a poll or
+  two. That is the unit, not a failed write.
+- Command ordering matters: the unit ignores a `0x33 work_mode` that arrives
+  right after `0x31 running=1`, and keeps running the previously stored mode.
+  Writing `work_mode` therefore always sends the mode first and then a
+  `running=1` follow-up in a strictly ordered sequence. Do not put
+  `running` and `work_mode` in the same set payload (z2m dispatches the keys
+  separately and the mode gets lost).
+- Each mode keeps its own target temperature: switching cool → heat → cool
+  restores the stored per-mode setpoint (e.g. 26 → 24 → 26). MQTT only carries
+  the `work_mode` write; the target change comes from the indoor unit.
+- Home Assistant modelling: z2m can only create **one** HA device per IEEE
+  address, so all `unit_*` entities live on the single「空调网关」device and
+  there is no way to expose the five indoor units as child devices from the
+  converter. For that, publish per-unit MQTT discovery on the HA side with
+  `tools/vg01_ha_units.py` (`show|publish|verify|remove` in the main repo):
+  each unit gets a `climate` with its own `device.identifiers` and
+  `via_device: zigbee2mqtt_0x000d6f00184cc5ad`, so HA shows「次卧空调」…
+  「主卧空调」under the gateway. The native `unit_*` entities are left in
+  place as diagnostics.
+- Operational notes:
+  - every `bridge/request/converter/save` reload creates a new module instance,
+    so old 15 s poll timers are not cleared. Restart Zigbee2MQTT after editing
+    the converter to avoid stacked polls.
+  - a rejected promise in `onEvent`/`configure`/the poll timer is an
+    **unhandled rejection** and Node terminates Zigbee2MQTT on those (observed:
+    crash loop with `bridge/state` flapping offline). The poll is therefore
+    wrapped in `try/catch`; keep it that way when editing.
 
 ### DIM001 / DIM003 / DL002 / LB001 / MT001 (CCT lights)
 
@@ -239,7 +287,12 @@ configuration:
 - `delete_all_trip` and `factory_recovery` calibration triggers (commands
   0x09/0x0a).
 - TERNCY-CM07 additionally exposes `tilt_angle` (-90..90 degrees, sent via
-  GoToTiltValue command 0x07; set-only until a tilt report is sniffed).
+  GoToTiltValue command 0x07). The angle encoding is **two's complement**
+  (gateway static proof: `WriteAttrTask::createEzspRequest` passes the raw
+  int32 straight through, so -90 = `0xFFA6`). Attribute 0x0004
+  (`currentPositionTiltDdegree`) is decoded back into `tilt_angle`, so tilt
+  position is now both set and reported. CM07 lift uses the same percent-open
+  converters and the same `0xfccc` 0x26 motor report as CM01.
 - TERNCY-RM02 is a roller blind controller (earlier notes mislabeled it as a
   scene remote).
 - Trip calibration differs between the motors: **CM01** re-learns its end
@@ -264,8 +317,22 @@ Sleeping end device on the standard DoorLock cluster:
 - `state` LOCK/UNLOCK via standard DoorLock commands 1/0.
 - `battery` (PowerCfg batteryPercentageRemaining), `door_state`,
   `auto_relock_time`, and `sound_volume`.
-- The private `0xfe03` E19 key/keycard table and PIN-code management are not
-  exposed yet.
+- Operation events via the standard DoorLock OperationEventNotification
+  command: `action` (ZCL 1..15; **door bell is code 100 on the wire**, the
+  app-side enum 16 is also accepted), `action_user`, and `action_source_name`
+  (`keypad/rf/manual/rfid/fingerprint/indoor_button/auto_lock/outdoor_close_button/indeterminate`).
+  The firmware's locked/unlocked bitmasks are applied to the event code, so
+  `state` updates immediately instead of waiting for the next check-in.
+- Key management events via ProgrammingEventNotification (cmd 0x21):
+  `programming_action` (`master_code_changed/pin_code_added/pin_code_deleted/
+  pin_code_changed/rfid_code_added/rfid_code_deleted`), `programming_user`,
+  `programming_source_name`.
+- The private `0xfe03` E19 key table is exposed read-only
+  (`e19_key_table_length`, `e19_table_state`). Adding/removing keys and the
+  standard PIN-code commands (Set/Get/ClearPinCode) are deliberately not
+  exposed: they need a dedicated UX and a mistake can lock people out.
+- This is richer than the original gateway LAN integration, which only pushed
+  lock state and battery.
 
 ## Install Zigbee2MQTT External Converter
 
